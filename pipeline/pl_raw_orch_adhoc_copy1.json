@@ -1,0 +1,361 @@
+{
+	"name": "pl_raw_orch_adhoc_copy1",
+	"properties": {
+		"description": "RAW ADHOC 마스터. Ins_master_run(스크립트) -> run_check -> 수집 이력 생성 -> dispatcher -> Master 종료. 소스 DB명 / 추출쿼리 / landing_path / file_name 을 파라미터로 받아 GEN2 에 수집 (TABLE sink 없음)",
+		"activities": [
+			{
+				"name": "Ins_master_run",
+				"description": "Master PENDING 등록 + 검증 (그룹 / 필수 파라미터 / ADHOC 대상 1건). 실패하면 마스터도 실패 (Master 행 없음)",
+				"type": "Script",
+				"dependsOn": [],
+				"policy": {
+					"timeout": "0.00:10:00",
+					"retry": 1,
+					"retryIntervalInSeconds": 30,
+					"secureOutput": false,
+					"secureInput": false
+				},
+				"userProperties": [],
+				"linkedServiceName": {
+					"referenceName": "AzurePostgreSql1",
+					"type": "LinkedServiceReference"
+				},
+				"typeProperties": {
+					"scripts": [
+						{
+							"type": "Query",
+							"text": {
+								"value": "/* pl_raw_orch_adhoc > Ins_master_run\n   마스터 실행 구분은 REQUEST, 수집 실행 구분은 ADHOC.\n   ADF 파라미터 p_target_id: String, 기본값 빈 문자열. 동일 DB에 후보가 여럿이면 지정한다.\n   소스 DB 및 선택한 target_id 기준으로 미삭제 GEN2 대상이 정확히 1건이어야 한다.\n   후속 Start_ingest_pipeline은 이번 실행의 run_param.target_id로 대상을 조회한다.\n*/\nWITH p AS (\n    SELECT\n        NULLIF(btrim('@{pipeline().RunId}'), '') AS master_run_id,\n        NULLIF(btrim('@{replace(pipeline().Pipeline, '''', '''''')}'), '') AS pipeline_nm,\n        NULLIF(btrim('@{replace(coalesce(pipeline().parameters.p_src_db_nm, ''), '''', '''''')}'), '') AS src_db_nm,\n        NULLIF(btrim('@{replace(coalesce(pipeline().parameters.p_extract_query, ''), '''', '''''')}'), '') AS extract_query,\n        NULLIF(btrim('@{replace(coalesce(pipeline().parameters.p_landing_path, ''), '''', '''''')}'), '') AS landing_path,\n        NULLIF(btrim('@{replace(coalesce(pipeline().parameters.p_file_name, ''), '''', '''''')}'), '') AS file_name,\n        NULLIF(btrim('@{replace(coalesce(pipeline().parameters.p_requester, ''), '''', '''''')}'), '') AS requester,\n        COALESCE(NULLIF(btrim('@{pipeline().TriggerType}'), ''), 'Manual') AS trigger_type,\n        COALESCE(NULLIF(btrim('@{replace(coalesce(pipeline().TriggerName, ''), '''', '''''')}'), ''), 'Manual') AS trigger_nm,\n        NULLIF(btrim('@{replace(pipeline().DataFactory, '''', '''''')}'), '') AS created_by\n),\ntarget_match AS (\n    SELECT count(*) AS cnt, min(m.target_id) AS target_id\n      FROM p\n      JOIN adfadm.ctl_ingest_target_master m\n        ON upper(m.src_db_nm) = upper(p.src_db_nm)\n       AND m.delete_yn = 'N'\n       AND m.sink_type_cd = 'GEN2'\n),\nparams AS (\n    SELECT p.*,\n           concat_ws(',',\n               CASE WHEN src_db_nm IS NULL THEN 'p_src_db_nm' END,\n               CASE WHEN extract_query IS NULL THEN 'p_extract_query' END,\n               CASE WHEN landing_path IS NULL THEN 'p_landing_path' END,\n               CASE WHEN file_name IS NULL THEN 'p_file_name' END\n           ) AS missing\n      FROM p\n),\nvalidated AS (\n    SELECT p.*, t.target_id,\n           CASE\n               WHEN p.master_run_id IS NULL OR p.pipeline_nm IS NULL\n                   THEN concat('MASTER_PARAM_MISSING:', p.master_run_id, '/', p.pipeline_nm)\n               WHEN p.missing <> ''\n                   THEN concat('ADHOC_PARAM_MISSING:', p.missing)\n               WHEN t.cnt <> 1\n                   THEN concat('ADHOC_TARGET_NOT_FOUND_OR_DUP:', p.src_db_nm,' cnt=', t.cnt)\n               ELSE '1'\n           END::int AS chk\n      FROM params p\n     CROSS JOIN target_match t\n),\nins AS (\n    INSERT INTO adfadm.ctl_master_pipeline_run (\n        master_run_id, master_pipeline_nm, trigger_type_cd, adf_trigger_nm,\n        run_group_id, init_load_group, run_type_override_cd, run_param,\n        child_total_cnt, status, created_by\n    )\n    SELECT v.master_run_id,\n           v.pipeline_nm,\n           CASE WHEN upper(v.trigger_type) = 'MANUAL' THEN 'MANUAL' ELSE 'SCHEDULE' END,\n           v.trigger_nm,\n           NULL,\n           NULL,\n           'REQUEST',\n           jsonb_strip_nulls(jsonb_build_object(\n               'job_type_cd',  'ADHOC',\n               'target_id',    v.target_id,\n               'src_db_nm',    v.src_db_nm,\n               'landing_path', v.landing_path,\n               'file_name',    v.file_name,\n               'requester',    v.requester\n           )),\n           0,\n           'PENDING',\n           v.created_by\n      FROM validated v\n     WHERE v.chk = 1\n    ON CONFLICT (master_run_id) DO NOTHING\n    RETURNING master_run_id, trigger_type_cd, adf_trigger_nm,\n              run_group_id, run_param, child_total_cnt, status\n)\nSELECT i.master_run_id,\n       i.trigger_type_cd,\n       i.adf_trigger_nm,\n       i.run_group_id,\n       i.run_param::text AS run_param,\n       i.child_total_cnt,\n       i.status,\n       v.chk\n  FROM validated v\n  LEFT JOIN ins i ON TRUE;\n",
+								"type": "Expression"
+							}
+						}
+					],
+					"scriptBlockExecutionTimeout": "00:10:00"
+				}
+			},
+			{
+				"name": "Exec_run_check",
+				"description": "전역 skip / Trigger 이력. SKIP 이면 Master = SKIPPED (BIZDAY 판정은 사용 안 함)",
+				"type": "ExecutePipeline",
+				"dependsOn": [
+					{
+						"activity": "Ins_master_run",
+						"dependencyConditions": [
+							"Succeeded"
+						]
+					}
+				],
+				"policy": {
+					"secureInput": false
+				},
+				"userProperties": [],
+				"typeProperties": {
+					"pipeline": {
+						"referenceName": "pl_cmn_run_check",
+						"type": "PipelineReference"
+					},
+					"waitOnCompletion": true,
+					"parameters": {
+						"p_master_run_id": {
+							"value": "@pipeline().RunId",
+							"type": "Expression"
+						},
+						"p_master_pipeline_nm": {
+							"value": "@pipeline().Pipeline",
+							"type": "Expression"
+						},
+						"p_trigger_type": {
+							"value": "@pipeline().TriggerType",
+							"type": "Expression"
+						},
+						"p_trigger_nm": {
+							"value": "@pipeline().TriggerName",
+							"type": "Expression"
+						},
+						"p_trigger_id": {
+							"value": "@pipeline().TriggerId",
+							"type": "Expression"
+						},
+						"p_run_group_nm": {
+							"value": "@trim(pipeline().parameters.p_run_group_nm)",
+							"type": "Expression"
+						},
+						"p_scheduled_time": {
+							"value": "@if(\n  not(equals(pipeline().TriggerTime, null)),\n  formatDateTime(pipeline().TriggerTime, 'yyyy-MM-dd HH:mm:ss'),\n  formatDateTime(convertTimeZone(utcNow(), 'UTC', 'Korea Standard Time'), 'yyyy-MM-dd HH:mm:ss')\n)",
+							"type": "Expression"
+						},
+						"p_bizday_n": "",
+						"p_bizday_offset": "",
+						"p_requester": {
+							"value": "@pipeline().parameters.p_requester",
+							"type": "Expression"
+						}
+					}
+				}
+			},
+			{
+				"name": "Fail_master_run_check",
+				"description": "run_check 실패 -> Master FAILED",
+				"type": "Script",
+				"dependsOn": [
+					{
+						"activity": "Exec_run_check",
+						"dependencyConditions": [
+							"Failed"
+						]
+					}
+				],
+				"policy": {
+					"timeout": "0.00:10:00",
+					"retry": 0,
+					"retryIntervalInSeconds": 30,
+					"secureOutput": false,
+					"secureInput": false
+				},
+				"userProperties": [],
+				"linkedServiceName": {
+					"referenceName": "AzurePostgreSql1",
+					"type": "LinkedServiceReference"
+				},
+				"typeProperties": {
+					"scripts": [
+						{
+							"type": "NonQuery",
+							"text": {
+								"value": "/* Fail_master_run_check : Exec_run_check 실패 시. Master 는 PENDING -> FAILED */\nUPDATE adfadm.ctl_master_pipeline_run\n   SET status          = 'FAILED',\n       child_total_cnt = 0,\n       child_succ_cnt  = 0,\n       child_fail_cnt  = 0,\n       error_log       = left('[Exec_run_check] '\n                              || '@{replace(activity('Exec_run_check').error.message, '''', '''''')}', 4000),\n       end_dt          = now(),\n       updated_by      = '@{pipeline().DataFactory}',\n       updated_dt      = now()\n WHERE master_run_id = '@{pipeline().RunId}'\n   AND status IN ('PENDING', 'RUNNING');\n",
+								"type": "Expression"
+							}
+						}
+					],
+					"scriptBlockExecutionTimeout": "00:10:00"
+				}
+			},
+			{
+				"name": "Start_ingest_pipeline Script",
+				"description": "Master RUNNING 전환 + 수집 이력 PENDING 1건 생성 (재시도 0)",
+				"type": "Script",
+				"dependsOn": [
+					{
+						"activity": "Exec_run_check",
+						"dependencyConditions": [
+							"Succeeded"
+						]
+					}
+				],
+				"policy": {
+					"timeout": "0.00:10:00",
+					"retry": 0,
+					"retryIntervalInSeconds": 30,
+					"secureOutput": false,
+					"secureInput": false
+				},
+				"userProperties": [],
+				"linkedServiceName": {
+					"referenceName": "AzurePostgreSql1",
+					"type": "LinkedServiceReference"
+				},
+				"typeProperties": {
+					"scripts": [
+						{
+							"type": "Query",
+							"text": {
+								"value": "/* pl_raw_orch_adhoc > Start_ingest_pipeline Script\n   앞 활동에서 선택한 target_id를 사용한다. Script retry는 기존과 같이 0.\n   PENDING일 때만 이력을 생성한다. 대상이 삭제되거나 조건이 바뀌면 문장 전체가 취소된다.\n   ctl_ingest_pipeline_run은 ADHOC에 대해 run_group_id, run_rule_id의 NULL을 허용해야 한다.\n*/\nWITH p AS (\n    SELECT NULLIF(btrim('@{pipeline().RunId}'), '') AS master_run_id,\n           NULLIF(btrim('@{replace(coalesce(pipeline().parameters.p_extract_query, ''), '''', '''''')}'), '') AS extract_query,\n           NULLIF(btrim('@{replace(pipeline().DataFactory, '''', '''''')}'), '') AS created_by\n),\nmst AS (\n    UPDATE adfadm.ctl_master_pipeline_run h\n       SET status          = 'RUNNING',\n           start_dt        = now(),\n           updated_by      = p.created_by,\n           updated_dt      = now(),\n           child_total_cnt = 1\n      FROM p\n     WHERE h.master_run_id = p.master_run_id\n       AND h.status = 'PENDING'\n    RETURNING h.master_run_id, h.run_param\n),\nins AS (\n    INSERT INTO adfadm.ctl_ingest_pipeline_run (\n        master_run_id, run_group_id, run_rule_id, target_id,\n        ingest_pipeline_nm, run_type_cd, sink_type_cd,\n        src_type, src_db_nm, src_schema_nm, src_table_nm,\n        cdc_tgt_db_nm, cdc_tgt_schema_nm, data_class,\n        extract_query, landing_path, file_name, status, created_by\n    )\n    SELECT h.master_run_id,\n           NULL, NULL,\n           CASE WHEN m.target_id IS NULL\n                THEN concat('ADHOC_TARGET_UNAVAILABLE:target_id=',\n                            h.run_param ->> 'target_id', ' db=', h.run_param ->> 'src_db_nm')::bigint\n                ELSE m.target_id\n           END,\n           'pl_' || lower(m.data_class) || '_ingest_' || lower(m.src_type) || '_'\n               || upper(coalesce(nullif(btrim(m.cdc_tgt_db_nm), ''), m.src_db_nm)),\n           'ADHOC', m.sink_type_cd,\n           m.src_type, m.src_db_nm, m.src_schema_nm, m.src_table_nm,\n           nullif(btrim(m.cdc_tgt_db_nm), ''), nullif(btrim(m.cdc_tgt_schema_nm), ''), m.data_class,\n           p.extract_query, h.run_param ->> 'landing_path', h.run_param ->> 'file_name',\n           'PENDING', p.created_by\n      FROM mst h\n     CROSS JOIN p\n      LEFT JOIN adfadm.ctl_ingest_target_master m\n        ON m.target_id = (h.run_param ->> 'target_id')::bigint\n       AND upper(m.src_db_nm) = upper(h.run_param ->> 'src_db_nm')\n       AND m.delete_yn = 'N'\n       AND m.sink_type_cd = 'GEN2'\n    RETURNING ingest_pipeline_id, master_run_id, ingest_pipeline_nm,\n              extract_query, landing_path, file_name, target_id, status\n)\nSELECT ingest_pipeline_id, master_run_id, ingest_pipeline_nm,\n       extract_query, landing_path, file_name, target_id, status\n  FROM ins;\n",
+								"type": "Expression"
+							}
+						}
+					],
+					"scriptBlockExecutionTimeout": "00:10:00"
+				}
+			},
+			{
+				"name": "ForEach_child_ingest",
+				"description": "ADHOC 수집 대상 1건 자식 수집 파이프라인 호출 (SKIPPED 등으로 0건이면 건너뜀)",
+				"type": "ForEach",
+				"dependsOn": [
+					{
+						"activity": "Start_ingest_pipeline Script",
+						"dependencyConditions": [
+							"Succeeded"
+						]
+					}
+				],
+				"userProperties": [],
+				"typeProperties": {
+					"items": {
+						"value": "@if(greater(length(activity('Start_ingest_pipeline Script').output.resultSets), 0), activity('Start_ingest_pipeline Script').output.resultSets[0].rows, json('[]'))",
+						"type": "Expression"
+					},
+					"isSequential": true,
+					"activities": [
+						{
+							"name": "pipeline_dispatcher",
+							"type": "ExecutePipeline",
+							"dependsOn": [],
+							"policy": {
+								"secureInput": false
+							},
+							"userProperties": [],
+							"typeProperties": {
+								"pipeline": {
+									"referenceName": "pl_dispatcher_ingest",
+									"type": "PipelineReference"
+								},
+								"waitOnCompletion": true,
+								"parameters": {
+									"p_child_pipeline_nm": {
+										"value": "@item().ingest_pipeline_nm",
+										"type": "Expression"
+									},
+									"p_landing_path": {
+										"value": "@item().landing_path",
+										"type": "Expression"
+									},
+									"p_file_name": {
+										"value": "@item().file_name",
+										"type": "Expression"
+									},
+									"p_extract_query": {
+										"value": "@item().extract_query",
+										"type": "Expression"
+									},
+									"p_ingest_pipeline_id": {
+										"value": "@item().ingest_pipeline_id",
+										"type": "Expression"
+									},
+									"p_master_run_id": {
+										"value": "@item().master_run_id",
+										"type": "Expression"
+									}
+								}
+							}
+						}
+					]
+				}
+			},
+			{
+				"name": "End_master_run",
+				"description": "Master 종료 (수집 이력 집계)",
+				"type": "Script",
+				"dependsOn": [
+					{
+						"activity": "ForEach_child_ingest",
+						"dependencyConditions": [
+							"Completed"
+						]
+					}
+				],
+				"policy": {
+					"timeout": "0.00:10:00",
+					"retry": 0,
+					"retryIntervalInSeconds": 30,
+					"secureOutput": false,
+					"secureInput": false
+				},
+				"userProperties": [],
+				"linkedServiceName": {
+					"referenceName": "AzurePostgreSql1",
+					"type": "LinkedServiceReference"
+				},
+				"typeProperties": {
+					"scripts": [
+						{
+							"type": "NonQuery",
+							"text": {
+								"value": "/* End_master_run : ForEach 완료 시 (성공 / 실패 모두). RUNNING 인 Master 만 갱신 (Fail_master_run 이 바꾼 행 · SKIPPED 는 유지)\n   종료 시점에 RUNNING / PENDING 으로 남은 수집 행은 실패로 집계 */\nWITH c AS (\n    SELECT count(*)                                                        AS total_cnt,\n           count(*) FILTER (WHERE status = 'SUCCEEDED')                    AS succ_cnt,\n           count(*) FILTER (WHERE status IN ('FAILED','RUNNING','PENDING')) AS fail_cnt\n      FROM adfadm.ctl_ingest_pipeline_run\n     WHERE master_run_id = '@{pipeline().RunId}'\n       AND status <> 'SKIPPED'\n)\nUPDATE adfadm.ctl_master_pipeline_run m\n   SET child_total_cnt = c.total_cnt,\n       child_succ_cnt  = c.succ_cnt,\n       child_fail_cnt  = c.fail_cnt,\n       status          = CASE WHEN c.fail_cnt = 0 THEN 'SUCCEEDED' ELSE 'FAILED' END,\n       error_log       = CASE WHEN c.fail_cnt = 0 THEN m.error_log\n                              ELSE '수집 실패 ' || c.fail_cnt || '건 (ctl_ingest_pipeline_run 확인)' END,\n       end_dt          = now(),\n       updated_by      = '@{pipeline().DataFactory}',\n       updated_dt      = now()\n  FROM c\n WHERE m.master_run_id = '@{pipeline().RunId}'\n   AND m.status = 'RUNNING';\n",
+								"type": "Expression"
+							}
+						}
+					],
+					"scriptBlockExecutionTimeout": "00:10:00"
+				}
+			},
+			{
+				"name": "Fail_master_run",
+				"description": "Start_ingest 실패 -> Master FAILED",
+				"type": "Script",
+				"dependsOn": [
+					{
+						"activity": "Start_ingest_pipeline Script",
+						"dependencyConditions": [
+							"Failed"
+						]
+					}
+				],
+				"policy": {
+					"timeout": "0.00:10:00",
+					"retry": 0,
+					"retryIntervalInSeconds": 30,
+					"secureOutput": false,
+					"secureInput": false
+				},
+				"userProperties": [],
+				"linkedServiceName": {
+					"referenceName": "AzurePostgreSql1",
+					"type": "LinkedServiceReference"
+				},
+				"typeProperties": {
+					"scripts": [
+						{
+							"type": "NonQuery",
+							"text": {
+								"value": "/* Fail_master_run : Start_ingest_pipeline Script 실패 시. 수집 이력 INSERT 실패면 같은 문장의 RUNNING 전환도 취소되어 Master 는 PENDING 으로 남아 있음 */\nUPDATE adfadm.ctl_master_pipeline_run\n   SET status          = 'FAILED',\n       child_total_cnt = 0,\n       child_succ_cnt  = 0,\n       child_fail_cnt  = 0,\n       error_log       = left('[Start_ingest_pipeline Script] '\n                              || '@{replace(activity('Start_ingest_pipeline Script').error.message, '''', '''''')}', 4000),\n       end_dt          = now(),\n       updated_by      = '@{pipeline().DataFactory}',\n       updated_dt      = now()\n WHERE master_run_id = '@{pipeline().RunId}'\n   AND status IN ('PENDING', 'RUNNING');\n",
+								"type": "Expression"
+							}
+						}
+					],
+					"scriptBlockExecutionTimeout": "00:10:00"
+				}
+			},
+			{
+				"name": "Failed_Child_Ingest_run",
+				"type": "Fail",
+				"dependsOn": [
+					{
+						"activity": "ForEach_child_ingest",
+						"dependencyConditions": [
+							"Failed"
+						]
+					}
+				],
+				"userProperties": [],
+				"typeProperties": {
+					"message": {
+						"value": "@{pipeline().Pipeline} 파이프라인 수행 중 Child Ingest Pipeline 수행 장애발생",
+						"type": "Expression"
+					},
+					"errorCode": "-1"
+				}
+			}
+		],
+		"parameters": {
+			"p_src_db_nm": {
+				"type": "String",
+				"defaultValue": "xmeta"
+			},
+			"p_extract_query": {
+				"type": "String",
+				"defaultValue": "select * from db2inst1.test_clym"
+			},
+			"p_landing_path": {
+				"type": "String",
+				"defaultValue": "test"
+			},
+			"p_file_name": {
+				"type": "String",
+				"defaultValue": "test.parquet"
+			},
+			"p_run_group_nm": {
+				"type": "String",
+				"defaultValue": "ADHOC"
+			},
+			"p_requester": {
+				"type": "String",
+				"defaultValue": " "
+			}
+		},
+		"folder": {
+			"name": "raw/orchestration"
+		},
+		"annotations": []
+	}
+}
