@@ -149,7 +149,7 @@
 				},
 				"userProperties": [],
 				"linkedServiceName": {
-					"referenceName": "AzurePostgreSql1",
+					"referenceName": "AzurePostgreSql2",
 					"type": "LinkedServiceReference"
 				},
 				"typeProperties": {
