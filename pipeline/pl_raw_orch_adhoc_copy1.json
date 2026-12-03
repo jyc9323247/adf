@@ -17,7 +17,7 @@
 				},
 				"userProperties": [],
 				"linkedServiceName": {
-					"referenceName": "AzurePostgreSql1",
+					"referenceName": "AzurePostgreSql2",
 					"type": "LinkedServiceReference"
 				},
 				"typeProperties": {
@@ -25,7 +25,7 @@
 						{
 							"type": "Query",
 							"text": {
-								"value": "/* pl_raw_orch_adhoc > Ins_master_run\n   마스터 실행 구분은 REQUEST, 수집 실행 구분은 ADHOC.\n   ADF 파라미터 p_target_id: String, 기본값 빈 문자열. 동일 DB에 후보가 여럿이면 지정한다.\n   소스 DB 및 선택한 target_id 기준으로 미삭제 GEN2 대상이 정확히 1건이어야 한다.\n   후속 Start_ingest_pipeline은 이번 실행의 run_param.target_id로 대상을 조회한다.\n*/\nWITH p AS (\n    SELECT\n        NULLIF(btrim('@{pipeline().RunId}'), '') AS master_run_id,\n        NULLIF(btrim('@{replace(pipeline().Pipeline, '''', '''''')}'), '') AS pipeline_nm,\n        NULLIF(btrim('@{replace(coalesce(pipeline().parameters.p_src_db_nm, ''), '''', '''''')}'), '') AS src_db_nm,\n        NULLIF(btrim('@{replace(coalesce(pipeline().parameters.p_extract_query, ''), '''', '''''')}'), '') AS extract_query,\n        NULLIF(btrim('@{replace(coalesce(pipeline().parameters.p_landing_path, ''), '''', '''''')}'), '') AS landing_path,\n        NULLIF(btrim('@{replace(coalesce(pipeline().parameters.p_file_name, ''), '''', '''''')}'), '') AS file_name,\n        NULLIF(btrim('@{replace(coalesce(pipeline().parameters.p_requester, ''), '''', '''''')}'), '') AS requester,\n        COALESCE(NULLIF(btrim('@{pipeline().TriggerType}'), ''), 'Manual') AS trigger_type,\n        COALESCE(NULLIF(btrim('@{replace(coalesce(pipeline().TriggerName, ''), '''', '''''')}'), ''), 'Manual') AS trigger_nm,\n        NULLIF(btrim('@{replace(pipeline().DataFactory, '''', '''''')}'), '') AS created_by\n),\ntarget_match AS (\n    SELECT count(*) AS cnt, min(m.target_id) AS target_id\n      FROM p\n      JOIN adfadm.ctl_ingest_target_master m\n        ON upper(m.src_db_nm) = upper(p.src_db_nm)\n       AND m.delete_yn = 'N'\n       AND m.sink_type_cd = 'GEN2'\n),\nparams AS (\n    SELECT p.*,\n           concat_ws(',',\n               CASE WHEN src_db_nm IS NULL THEN 'p_src_db_nm' END,\n               CASE WHEN extract_query IS NULL THEN 'p_extract_query' END,\n               CASE WHEN landing_path IS NULL THEN 'p_landing_path' END,\n               CASE WHEN file_name IS NULL THEN 'p_file_name' END\n           ) AS missing\n      FROM p\n),\nvalidated AS (\n    SELECT p.*, t.target_id,\n           CASE\n               WHEN p.master_run_id IS NULL OR p.pipeline_nm IS NULL\n                   THEN concat('MASTER_PARAM_MISSING:', p.master_run_id, '/', p.pipeline_nm)\n               WHEN p.missing <> ''\n                   THEN concat('ADHOC_PARAM_MISSING:', p.missing)\n               WHEN t.cnt <> 1\n                   THEN concat('ADHOC_TARGET_NOT_FOUND_OR_DUP:', p.src_db_nm,' cnt=', t.cnt)\n               ELSE '1'\n           END::int AS chk\n      FROM params p\n     CROSS JOIN target_match t\n),\nins AS (\n    INSERT INTO adfadm.ctl_master_pipeline_run (\n        master_run_id, master_pipeline_nm, trigger_type_cd, adf_trigger_nm,\n        run_group_id, init_load_group, run_type_override_cd, run_param,\n        child_total_cnt, status, created_by\n    )\n    SELECT v.master_run_id,\n           v.pipeline_nm,\n           CASE WHEN upper(v.trigger_type) = 'MANUAL' THEN 'MANUAL' ELSE 'SCHEDULE' END,\n           v.trigger_nm,\n           NULL,\n           NULL,\n           'REQUEST',\n           jsonb_strip_nulls(jsonb_build_object(\n               'job_type_cd',  'ADHOC',\n               'target_id',    v.target_id,\n               'src_db_nm',    v.src_db_nm,\n               'landing_path', v.landing_path,\n               'file_name',    v.file_name,\n               'requester',    v.requester\n           )),\n           0,\n           'PENDING',\n           v.created_by\n      FROM validated v\n     WHERE v.chk = 1\n    ON CONFLICT (master_run_id) DO NOTHING\n    RETURNING master_run_id, trigger_type_cd, adf_trigger_nm,\n              run_group_id, run_param, child_total_cnt, status\n)\nSELECT i.master_run_id,\n       i.trigger_type_cd,\n       i.adf_trigger_nm,\n       i.run_group_id,\n       i.run_param::text AS run_param,\n       i.child_total_cnt,\n       i.status,\n       v.chk\n  FROM validated v\n  LEFT JOIN ins i ON TRUE;\n",
+								"value": "/* pl_raw_orch_adhoc > Ins_master_run\n   마스터 실행 구분은 REQUEST, 수집 실행 구분은 ADHOC.\n   ADF 파라미터 p_target_id: String, 기본값 빈 문자열. 동일 DB에 후보가 여럿이면 지정한다.\n   소스 DB 및 선택한 target_id 기준으로 미삭제 GEN2 대상이 정확히 1건이어야 한다.\n   후속 Start_ingest_pipeline은 이번 실행의 run_param.target_id로 대상을 조회한다.\n*/\nWITH p AS (\n    SELECT\n        NULLIF(btrim('@{pipeline().RunId}'), '') AS master_run_id,\n        NULLIF(btrim('@{replace(pipeline().Pipeline, '''', '''''')}'), '') AS pipeline_nm,\n        NULLIF(btrim('@{replace(coalesce(pipeline().parameters.p_src_db_nm, ''), '''', '''''')}'), '') AS src_db_nm,\n        NULLIF(btrim('@{replace(coalesce(pipeline().parameters.p_extract_query, ''), '''', '''''')}'), '') AS extract_query,\n        NULLIF(btrim('@{replace(coalesce(pipeline().parameters.p_landing_path, ''), '''', '''''')}'), '') AS landing_path,\n        NULLIF(btrim('@{replace(coalesce(pipeline().parameters.p_file_name, ''), '''', '''''')}'), '') AS file_name,\n        NULLIF(btrim('@{replace(coalesce(pipeline().parameters.p_requester, ''), '''', '''''')}'), '') AS requester,\n        COALESCE(NULLIF(btrim('@{pipeline().TriggerType}'), ''), 'Manual') AS trigger_type,\n        COALESCE(NULLIF(btrim('@{replace(coalesce(pipeline().TriggerName, ''), '''', '''''')}'), ''), 'Manual') AS trigger_nm,\n        NULLIF(btrim('@{replace(pipeline().DataFactory, '''', '''''')}'), '') AS created_by\n),\ntarget_match AS (\n    SELECT count(*) AS cnt, min(m.target_id) AS target_id\n      FROM p\n      JOIN adfadm.ctl_ingest_target_master m\n        ON upper(m.src_db_nm) = upper(p.src_db_nm) and upper(src_schema_nm)='ADHOC'\n       AND m.delete_yn = 'N'\n       AND m.sink_type_cd = 'GEN2'\n),\nparams AS (\n    SELECT p.*,\n           concat_ws(',',\n               CASE WHEN src_db_nm IS NULL THEN 'p_src_db_nm' END,\n               CASE WHEN extract_query IS NULL THEN 'p_extract_query' END,\n               CASE WHEN landing_path IS NULL THEN 'p_landing_path' END,\n               CASE WHEN file_name IS NULL THEN 'p_file_name' END\n           ) AS missing\n      FROM p\n),\nvalidated AS (\n    SELECT p.*, t.target_id,\n           CASE\n               WHEN p.master_run_id IS NULL OR p.pipeline_nm IS NULL\n                   THEN concat('MASTER_PARAM_MISSING:', p.master_run_id, '/', p.pipeline_nm)\n               WHEN p.missing <> ''\n                   THEN concat('ADHOC_PARAM_MISSING:', p.missing)\n               WHEN t.cnt <> 1\n                   THEN concat('ADHOC_TARGET_NOT_FOUND_OR_DUP:', p.src_db_nm,' cnt=', t.cnt)\n               ELSE '1'\n           END::int AS chk\n      FROM params p\n     CROSS JOIN target_match t\n),\nins AS (\n    INSERT INTO adfadm.ctl_master_pipeline_run (\n        master_run_id, master_pipeline_nm, trigger_type_cd, adf_trigger_nm,\n        run_group_id, init_load_group, run_type_override_cd, run_param,\n        child_total_cnt, status, created_by\n    )\n    SELECT v.master_run_id,\n           v.pipeline_nm,\n           CASE WHEN upper(v.trigger_type) = 'MANUAL' THEN 'MANUAL' ELSE 'SCHEDULE' END,\n           v.trigger_nm,\n           NULL,\n           NULL,\n           'REQUEST',\n           jsonb_strip_nulls(jsonb_build_object(\n               'job_type_cd',  'ADHOC',\n               'target_id',    v.target_id,\n               'src_db_nm',    v.src_db_nm,\n               'landing_path', v.landing_path,\n               'file_name',    v.file_name,\n               'requester',    v.requester\n           )),\n           0,\n           'PENDING',\n           v.created_by\n      FROM validated v\n     WHERE v.chk = 1\n    ON CONFLICT (master_run_id) DO NOTHING\n    RETURNING master_run_id, trigger_type_cd, adf_trigger_nm,\n              run_group_id, run_param, child_total_cnt, status\n)\nSELECT i.master_run_id,\n       i.trigger_type_cd,\n       i.adf_trigger_nm,\n       i.run_group_id,\n       i.run_param::text AS run_param,\n       i.child_total_cnt,\n       i.status,\n       v.chk\n  FROM validated v\n  LEFT JOIN ins i ON TRUE;\n",
 								"type": "Expression"
 							}
 						}
@@ -114,7 +114,7 @@
 				},
 				"userProperties": [],
 				"linkedServiceName": {
-					"referenceName": "AzurePostgreSql1",
+					"referenceName": "AzurePostgreSql2",
 					"type": "LinkedServiceReference"
 				},
 				"typeProperties": {
@@ -151,7 +151,7 @@
 				},
 				"userProperties": [],
 				"linkedServiceName": {
-					"referenceName": "AzurePostgreSql1",
+					"referenceName": "AzurePostgreSql2",
 					"type": "LinkedServiceReference"
 				},
 				"typeProperties": {
@@ -253,7 +253,7 @@
 				},
 				"userProperties": [],
 				"linkedServiceName": {
-					"referenceName": "AzurePostgreSql1",
+					"referenceName": "AzurePostgreSql2",
 					"type": "LinkedServiceReference"
 				},
 				"typeProperties": {
@@ -290,7 +290,7 @@
 				},
 				"userProperties": [],
 				"linkedServiceName": {
-					"referenceName": "AzurePostgreSql1",
+					"referenceName": "AzurePostgreSql2",
 					"type": "LinkedServiceReference"
 				},
 				"typeProperties": {
