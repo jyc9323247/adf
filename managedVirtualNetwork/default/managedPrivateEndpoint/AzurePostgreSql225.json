@@ -1,7 +1,0 @@
-{
-	"name": "AzurePostgreSql225",
-	"properties": {
-		"privateLinkResourceId": "/subscriptions/aca1fe2c-ac27-4d3a-84d7-47ae36fb1be7/resourceGroups/met_test_2026/providers/Microsoft.DBforPostgreSQL/flexibleServers/fdffdsfds",
-		"groupId": "postgresqlServer"
-	}
-}
